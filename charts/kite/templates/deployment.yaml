@@ -70,6 +70,8 @@ spec:
             - secretRef:
                 name: {{ include "kite.secret" . }}
           env:
+            - name: PORT
+              value: {{ .Values.service.port | quote }}
             - name: PLUGIN_DIR
               value: {{ $plugins.directory | default "/data/plugins" | quote }}
             {{- if .Values.host }}
