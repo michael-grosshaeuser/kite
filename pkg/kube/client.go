@@ -41,6 +41,7 @@ const (
 	defaultCacheSyncTimeout = 60 * time.Second
 	defaultKubeAPIQPS       = 50
 	defaultKubeAPIBurst     = 100
+	kubectlLastAppliedAnno  = "kubectl.kubernetes.io/last-applied-configuration"
 )
 
 // cacheSyncTimeout returns the configured cache sync timeout, overridable via
@@ -142,6 +143,7 @@ type ClientOptions struct {
 // K8sClient holds the Kubernetes client instances
 type K8sClient struct {
 	client.Client
+	APIReader     client.Reader
 	ClientSet     kubernetes.Interface
 	Configuration *rest.Config
 	MetricsClient *metricsclient.Clientset
@@ -151,6 +153,15 @@ type K8sClient struct {
 	httpTransport http.RoundTripper
 	done          <-chan struct{}
 	cancel        context.CancelFunc
+}
+
+// DirectReader returns an uncached reader when available so callers that need
+// full objects stripped from the informer cache can bypass it.
+func (c *K8sClient) DirectReader() client.Reader {
+	if c.APIReader != nil {
+		return c.APIReader
+	}
+	return c.Client
 }
 
 // impersonationRoundTripper replaces any Impersonate-* headers already on the
@@ -250,6 +261,7 @@ func NewClientWithOptions(config *rest.Config, opts ClientOptions) (*K8sClient, 
 	cacheEnabled := !opts.DisableCache && os.Getenv("DISABLE_CACHE") != "true"
 
 	var c client.Client
+	var apiReader client.Reader
 	if !cacheEnabled {
 		c, err = client.New(config, client.Options{
 			Scheme: runtimeScheme,
@@ -258,7 +270,9 @@ func NewClientWithOptions(config *rest.Config, opts ClientOptions) (*K8sClient, 
 			cancel()
 			return nil, fmt.Errorf("failed to create client: %w", err)
 		}
+		apiReader = c
 	} else {
+		stripManagedFields := cache.TransformStripManagedFields()
 		mgr, err := manager.New(config, manager.Options{
 			Scheme:         runtimeScheme,
 			LeaderElection: false,
@@ -275,7 +289,39 @@ func NewClientWithOptions(config *rest.Config, opts ClientOptions) (*K8sClient, 
 				},
 			},
 			Cache: cache.Options{
-				DefaultTransform: cache.TransformStripManagedFields(),
+				DefaultTransform: stripManagedFields,
+				ByObject: map[client.Object]cache.ByObject{
+					&apiextensionsv1.CustomResourceDefinition{}: {
+						Transform: func(obj any) (any, error) {
+							obj, err := stripManagedFields(obj)
+							if err != nil {
+								return obj, err
+							}
+							if crd, ok := obj.(*apiextensionsv1.CustomResourceDefinition); ok {
+								delete(crd.Annotations, kubectlLastAppliedAnno)
+								for i := range crd.Spec.Versions {
+									crd.Spec.Versions[i].Schema = nil
+								}
+							}
+							return obj, nil
+						},
+					},
+					&corev1.Secret{}: {
+						Transform: func(obj any) (any, error) {
+							obj, err := stripManagedFields(obj)
+							if err != nil {
+								return obj, err
+							}
+							if secret, ok := obj.(*corev1.Secret); ok {
+								delete(secret.Annotations, kubectlLastAppliedAnno)
+								for k := range secret.Data {
+									secret.Data[k] = nil
+								}
+							}
+							return obj, nil
+						},
+					},
+				},
 				DefaultWatchErrorHandler: func(ctx context.Context, r *toolscache.Reflector, err error) {
 					klog.V(2).Infof("informer watch error: %v", err)
 				},
@@ -311,10 +357,12 @@ func NewClientWithOptions(config *rest.Config, opts ClientOptions) (*K8sClient, 
 				"Consider increasing KITE_CACHE_SYNC_TIMEOUT or setting DISABLE_CACHE=true", cacheSyncTimeout())
 		}
 		c = mgr.GetClient()
+		apiReader = mgr.GetAPIReader()
 	}
 
 	return &K8sClient{
 		Client:        c,
+		APIReader:     apiReader,
 		ClientSet:     clientset,
 		Configuration: config,
 		MetricsClient: metricsClient,
@@ -382,6 +430,7 @@ func (c *K8sClient) ForImpersonation(userName string, groups []string) (*K8sClie
 
 	return &K8sClient{
 		Client:        runtimeClient,
+		APIReader:     runtimeClient,
 		ClientSet:     clientset,
 		Configuration: impCfg,
 		MetricsClient: metricsClient,
