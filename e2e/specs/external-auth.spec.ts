@@ -4,7 +4,7 @@ import { authFile } from '../env'
 
 const baseURL =
   process.env.KITE_E2E_BASE_URL ||
-  `http://127.0.0.1:${process.env.KITE_E2E_PORT || '38080'}`
+  `http://127.0.0.1:${process.env.KITE_E2E_PORT || '18080'}`
 const ldapURL = process.env.KITE_E2E_LDAP_URL
 const oauthIssuer = process.env.KITE_E2E_OAUTH_ISSUER
 
